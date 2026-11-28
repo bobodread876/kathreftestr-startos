@@ -1,0 +1,150 @@
+diff --git a/app/live/[...path]/route.ts b/app/live/[...path]/route.ts
+index 6079c30..5a78fb5 100644
+--- a/app/live/[...path]/route.ts
++++ b/app/live/[...path]/route.ts
+@@ -1,3 +1,7 @@
++import { open } from 'node:fs/promises';
++import { join } from 'node:path';
++import { Readable } from 'node:stream';
++import { getMirrorStatus } from '@/lib/mirror';
+ import { NextRequest, NextResponse } from 'next/server';
+ 
+ // Proxy HLS streams from MediaMTX
+@@ -5,6 +9,27 @@ export async function GET(
+   req: NextRequest,
+   { params }: { params: { path: string[] } }
+ ) {
++  const [id, name] = params.path;
++  const directory = getMirrorStatus(id)?.hlsDirectory;
++  if (directory) {
++    if (params.path.length !== 2 || !(name === 'index.m3u8' || /^segment[0-9]+\.ts$/.test(name))) {
++      return new NextResponse(null, { status: 404 });
++    }
++    try {
++      const file = await open(join(directory, name), 'r');
++      const playlist = name === 'index.m3u8';
++      return new NextResponse(Readable.toWeb(file.createReadStream()) as ReadableStream<Uint8Array>, {
++        headers: {
++          'Content-Type': playlist ? 'application/vnd.apple.mpegurl' : 'video/mp2t',
++          'Cache-Control': playlist ? 'no-store' : 'max-age=3600',
++          'Access-Control-Allow-Origin': '*',
++        },
++      });
++    } catch (error) {
++      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
++      return new NextResponse(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
++    }
++  }
+   const path = params.path.join('/');
+   // Forward the query string — MediaMTX's HLS variant playlists and segments
+   // carry a `?session=…` token; dropping it makes MediaMTX 401 every sub-request,
+diff --git a/lib/mirror.ts b/lib/mirror.ts
+index ce5e7af..f6b1639 100644
+--- a/lib/mirror.ts
++++ b/lib/mirror.ts
+@@ -1,8 +1,12 @@
++import { mkdtempSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
+ import { sourcePlatform } from "./source-platform";
+ import { spawn, ChildProcess } from "node:child_process";
+ import crypto from "node:crypto";
+ 
+ export interface MirrorHandle {
++  hlsDirectory?: string;
+   proc: ChildProcess;
+   id: string;
+   hlsUrl: string;
+@@ -57,42 +61,32 @@ export function startMirror(options: MirrorOptions): MirrorResult {
+   const platform = sourcePlatform(new URL(options.sourceUrl));
+   if (!platform) throw new Error("Unsupported stream source");
+ 
++  // Keep the viewer playlist across short gaps in the RTMP connection.
++  const hlsDirectory = platform === "youtube" ? mkdtempSync(join(tmpdir(), "kath-hls-")) : undefined;
+   let command: string;
+   if (platform === "youtube") {
+-    // Simplified approach - just try to get it working
+     command = `
+-      echo "[Stream $1] Starting YouTube stream handler..."
+-      
+-      # Try the simplest approach first
+-      echo "[Stream $1] Attempting direct stream with yt-dlp..."
+-      
+-      # Get the stream URL once and use it
+-      STREAM_URL=$(yt-dlp \
+-        --format "best[height<=720]" \
+-        --get-url \
+-        "$2" 2>/dev/null || echo "")
+-      
+-      if [ -n "$STREAM_URL" ]; then
+-        echo "[Stream $1] Successfully got stream URL"
+-        echo "[Stream $1] URL: \${STREAM_URL:0:50}..."
+-        
+-        # Stream it with ffmpeg
+-        ffmpeg -re -i "$STREAM_URL" \
+-          -c copy \
+-          -f flv "$4" 2>&1
+-      else
+-        echo "[Stream $1] Failed to get YouTube stream URL"
+-        echo "[Stream $1] YouTube may be blocking automated access from this server"
+-        echo "[Stream $1] Trying alternative: streamlink with YouTube plugin..."
+-        
+-        # Try streamlink as last resort
+-        streamlink "$2" best -O 2>&1 | \
+-          ffmpeg -re -i pipe:0 \
+-            -c copy \
+-            -f flv "$4" 2>&1
+-      fi
+-      
+-      echo "[Stream $1] Stream process ended"
++      set -o pipefail
++      publish_youtube() {
++        ffmpeg -re -i "$1" \
++          -c copy -f hls -hls_time 2 -hls_list_size 8 \
++          -hls_flags append_list+delete_segments+omit_endlist+temp_file \
++          -hls_segment_filename "$3/segment%d.ts" "$3/index.m3u8" \
++          -c copy -f flv "$2"
++      }
++      for attempt in 1 2 3 4; do
++        STREAM_URL=$(yt-dlp --format "best[height<=720]" --get-url "$2" 2>/dev/null) || STREAM_URL=""
++        if [ -n "$STREAM_URL" ]; then
++          publish_youtube "$STREAM_URL" "$4" "$5" && exit 0
++        else
++          streamlink "$2" best -O | publish_youtube pipe:0 "$4" "$5" && exit 0
++        fi
++        if [ "$attempt" -lt 4 ]; then
++          echo "[Stream $1] YouTube mirror interrupted. Reconnecting..."
++          sleep "$attempt"
++        fi
++      done
++      exit 1
+     `.trim();
+   } else {
+     // Use streamlink for Twitch with better error visibility
+@@ -112,7 +106,7 @@ export function startMirror(options: MirrorOptions): MirrorResult {
+   }
+   
+   // Keep the pipeline fixed. Bash receives the stream inputs as quoted arguments.
+-  const proc = spawn("bash", ["-c", command, "mirror", id, options.sourceUrl, quality, rtmpUrl], {
++  const proc = spawn("bash", ["-c", command, "mirror", id, options.sourceUrl, quality, rtmpUrl, hlsDirectory || ""], {
+     stdio: ["ignore", "pipe", "pipe"],
+     detached: true, // Give this stream its own Linux process group.
+     shell: false,
+@@ -131,6 +125,9 @@ export function startMirror(options: MirrorOptions): MirrorResult {
+     }
+   });
+ 
++  proc.once("close", () => {
++    if (hlsDirectory) rmSync(hlsDirectory, { recursive: true, force: true });
++  });
+   // Clean up on exit
+   proc.on("exit", (code) => {
+     console.log(`[Stream ${id}] Process exited with code ${code}`);
+@@ -143,6 +140,7 @@ export function startMirror(options: MirrorOptions): MirrorResult {
+   });
+ 
+   const handle: MirrorHandle = {
++    hlsDirectory,
+     proc,
+     id,
+     hlsUrl,
